@@ -1,0 +1,75 @@
+name: egress-probe
+
+# push 自动触发（首次推送即跑，无需 gh 手动 dispatch）；
+# workflow_dispatch 便于反复手点看跨 run 稳定性；schedule 每 6 小时看跨时段分散度。
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - name: echo egress ip (3 tries per slot)
+        run: |
+          out="ips-${{ matrix.slot }}.txt"
+          : > "$out"
+          for i in 1 2 3; do
+            ip=$(curl -s --max-time 10 https://api.ipify.org || echo "ERR")
+            geo=$(curl -s --max-time 10 "https://ipapi.co/${ip}/json/" \
+              | tr -d '\n' | sed 's/  */ /g' | cut -c1-160)
+            echo "slot=${{ matrix.slot }} try=$i egress_ip=$ip"
+            echo "slot=${{ matrix.slot }} try=$i geo=$geo"
+            echo "${{ matrix.slot }} $i $ip" >> "$out"
+            echo "- slot=${{ matrix.slot }} try=$i ip=\`$ip\`" >> "$GITHUB_STEP_SUMMARY"
+            sleep 2
+          done
+      - name: upload ips
+        uses: actions/upload-artifact@v4
+        with:
+          name: ips-${{ matrix.slot }}
+          path: ips-${{ matrix.slot }}.txt
+
+  collate:
+    needs: probe
+    runs-on: ubuntu-latest
+    steps:
+      - name: download all ip artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ips-
+          merge-multiple: true
+          path: all
+      - name: dedup + verdict
+        run: |
+          echo "===== RAW (slot try ip) ====="
+          cat all/*.txt | sort -n
+          echo
+          total=$(cat all/*.txt | wc -l | tr -d ' ')
+          distinct=$(awk '{print $3}' all/*.txt | sort -u | wc -l | tr -d ' ')
+          echo "===== VERDICT ====="
+          echo "total_samples=$total distinct_ips=$distinct"
+          echo
+          echo "----- per-IP hit count -----"
+          awk '{print $3}' all/*.txt | sort | uniq -c | sort -rn
+          echo
+          echo "----- within-slot drift -----"
+          for s in $(seq 1 12); do
+            n=$(awk -v s="$s" '$1==s{print $3}' all/*.txt | sort -u | wc -l | tr -d ' ')
+            echo "slot=$s distinct_within_slot=$n"
+          done
+          {
+            echo "### Leg A verdict"
+            echo "- total_samples=$total"
+            echo "- distinct_ips=$distinct (closer to 12 = more dispersed; 1~3 = shared NAT, reject)"
+            echo ""
+            echo '```'
+            awk '{print $3}' all/*.txt | sort | uniq -c | sort -rn
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
