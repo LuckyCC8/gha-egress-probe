@@ -28,7 +28,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
 import os
+import pathlib
 import re
 import sys
 import time
@@ -38,6 +40,11 @@ from urllib.parse import urlencode
 
 import httpx
 from Crypto.Cipher import AES
+
+try:  # 平铺部署（与 token_seal.py 同目录，如 GH runner 上 `python login_probe.py`）
+    from token_seal import seal
+except ModuleNotFoundError:  # 仓库内以包路径运行
+    from offload_node.token_seal import seal
 
 # --- 协议常量：逐字复刻自 backend/app/thirdparty/crypto.py 与 endpoints.py -------------------
 HM_AES_KEY = b"xeNtBVqzDc6tuNTh"
@@ -90,6 +97,7 @@ _ACCESS_PATTERN = re.compile(r"(?<=access=)[^&]+")
 _PHONE_PATTERN = re.compile(r"1[3-9][0-9]{9}")
 _EGRESS_SOURCES = ("https://api.ipify.org", "https://ipapi.co/ip/")
 PASSWORD_ENV = "ZSTEP_PROBE_PASSWORD"
+TRANSPORT_KEY_ENV = "ZSTEP_TOKEN_TRANSPORT_KEY"
 
 
 def _fp(value: str | None) -> str:
@@ -183,7 +191,10 @@ async def _grant_login_tokens(client: httpx.AsyncClient, access_code: str, phone
         "result": payload.get("result") if isinstance(payload, dict) else None,
         "login_fp": _fp(info.get("login_token") if isinstance(info, dict) else None),
         "userid_fp": _fp(str(info.get("user_id")) if isinstance(info, dict) else None),
+        # 以下三项是原始值，_run_chain 会 pop 出来只喂给 --emit-tokens 密封，绝不打印。
         "login_token": info.get("login_token") if ok else None,
+        "user_id_raw": str(info.get("user_id")) if ok else None,
+        "app_device_id": app_device_id,
     }
 
 
@@ -200,6 +211,8 @@ async def _grant_app_token(client: httpx.AsyncClient, login_token: str) -> dict:
         "ok": ok,
         "result": payload.get("result") if isinstance(payload, dict) else None,
         "app_fp": _fp(app_token if isinstance(app_token, str) else None),
+        # 原始 app_token：_run_chain 会 pop 出来只喂给 --emit-tokens 密封，绝不打印。
+        "app_token_raw": app_token if (ok and isinstance(app_token, str)) else None,
     }
 
 
@@ -210,11 +223,41 @@ def _json(resp: httpx.Response) -> object:
         return None
 
 
+def _emit_tokens(args: argparse.Namespace, raw: dict | None) -> None:
+    """把节点铸出的五列原始令牌密封回传：只在 --emit-tokens 时落盘，原文绝不打印。
+
+    传输密钥只从 TRANSPORT_KEY_ENV 读；未设则不落盘（宁可不回传，也不明文落盘）。
+    """
+    if not args.emit_tokens:
+        return
+    if raw is None:
+        print("链路未成功：无令牌可回传，跳过 --emit-tokens", file=sys.stderr)
+        return
+    key = os.environ.get(TRANSPORT_KEY_ENV, "")
+    if not key:
+        print(f"未设置 {TRANSPORT_KEY_ENV}：令牌不落盘（回传跳过）", file=sys.stderr)
+        return
+    blob = seal(json.dumps(raw, ensure_ascii=False), key)
+    pathlib.Path(args.emit_tokens).write_text(blob + "\n", encoding="utf-8")
+    print(f"已回传令牌密文 → {args.emit_tokens}（blob_fp={_fp(blob[:32])}）；原文不落盘、不打印")
+
+
 async def _run_chain(client: httpx.AsyncClient, account: str, password: str) -> dict:
-    """跑完整 ①②③ 一次，返回各步证据；任一步失败即停，不再发后续步骤。"""
+    """跑完整 ①②③ 一次，返回各步证据；任一步失败即停，不再发后续步骤。
+
+    成功时在 `_raw` 里带回五列原始令牌（access/login/app_token + user_id + app_device_id + phone），
+    仅供 --emit-tokens 密封回传；`_raw` 绝不被打印，_probe 会 pop 掉后再存证据。
+    """
     step1 = await _fire_access_code(client, account, password)
     access_code = step1.pop("_access")
-    out: dict = {"step1": step1, "step2": None, "step3": None, "chain_ok": False, "fires": 1}
+    out: dict = {
+        "step1": step1,
+        "step2": None,
+        "step3": None,
+        "chain_ok": False,
+        "fires": 1,
+        "_raw": None,
+    }
     print(
         f"  ① access_code: HTTP {step1['status']} ok={step1['ok']} "
         f"access_fp={step1['access_fp']} rate_limited={step1['rate_limited']}"
@@ -222,20 +265,33 @@ async def _run_chain(client: httpx.AsyncClient, account: str, password: str) -> 
     if not step1["ok"] or access_code is None:
         return out
     step2 = await _grant_login_tokens(client, access_code, _is_phone(account))
-    out["step2"] = {k: v for k, v in step2.items() if k != "login_token"}
+    login_token = step2.pop("login_token", None)
+    user_id_raw = step2.pop("user_id_raw", None)
+    app_device_id = step2.pop("app_device_id", None)
+    out["step2"] = step2
     print(
         f"  ② login_token: HTTP {step2['status']} ok={step2['ok']} result={step2['result']} "
         f"login_fp={step2['login_fp']} userid_fp={step2['userid_fp']}"
     )
-    if not step2["ok"] or not step2["login_token"]:
+    if not step2["ok"] or not login_token:
         return out
-    step3 = await _grant_app_token(client, step2["login_token"])
+    step3 = await _grant_app_token(client, login_token)
+    app_token_raw = step3.pop("app_token_raw", None)
     out["step3"] = step3
     print(
         f"  ③ app_token:   HTTP {step3['status']} ok={step3['ok']} result={step3['result']} "
         f"app_fp={step3['app_fp']}"
     )
     out["chain_ok"] = bool(step3["ok"])
+    if out["chain_ok"] and app_token_raw:
+        out["_raw"] = {
+            "access_token": access_code,
+            "login_token": login_token,
+            "app_token": app_token_raw,
+            "user_id": user_id_raw,
+            "app_device_id": app_device_id,
+            "phone": _is_phone(account),
+        }
     return out
 
 
@@ -268,6 +324,7 @@ async def _probe(args: argparse.Namespace, password: str) -> int:
     # trust_env=False：不读环境代理，出口就是本节点自身 IP，正是要测的对象。
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=20.0) as client:
         chain = await _run_chain(client, args.account, password)
+        _emit_tokens(args, chain.pop("_raw", None))
         verdict = {
             "node": args.node,
             "egress_ip": egress,
@@ -276,6 +333,7 @@ async def _probe(args: argparse.Namespace, password: str) -> int:
             "step1_status": chain["step1"]["status"],
             "step1_rate_limited": chain["step1"]["rate_limited"],
             "fires": chain["fires"],
+            "tokens_emitted": bool(args.emit_tokens and chain["chain_ok"]),
         }
         if args.chain_only:
             print(f"VERDICT {verdict}（--chain-only：未连打探阈值）")
@@ -299,6 +357,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--chain-only", action="store_true", help="只跑 ①②③ 验可达性，不连打探每 IP 阈值"
+    )
+    parser.add_argument(
+        "--emit-tokens",
+        default=None,
+        metavar="PATH",
+        help="链路成功后把五列原始令牌用 ZSTEP_TOKEN_TRANSPORT_KEY 密封写入该路径供本地复铸；"
+        "原文绝不打印。Leg C 通常与 --chain-only 同用，只烧一次 ①",
     )
     args = parser.parse_args(argv)
     if args.max_attempts < 1 or args.max_attempts > 30:

@@ -1,0 +1,47 @@
+name: leg-c
+
+# Leg C：令牌回传 —— 每个 job 在各自独立的境外 runner 出口 IP 上跑 Zepp 登录 ①②③（--chain-only，
+# 每账号只烧一次 ①），把五列令牌用传输密钥密封成密文 artifact 回传；本地再解封跑 Tier1/2/3 复铸，
+# 验证令牌是否与铸造源 IP 绑定。手动触发；口令与传输密钥走 repo secret，不进文件、不进命令行。
+on:
+  workflow_dispatch:
+
+jobs:
+  mint:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slot: 1
+            account: bigfish1@163.com
+          - slot: 2
+            account: bigfish2@163.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install deps
+        run: pip install --quiet httpx pycryptodome
+      - name: mint tokens from this runner IP and seal for roundtrip
+        env:
+          ZSTEP_PROBE_PASSWORD: ${{ secrets.ZSTEP_PROBE_PASSWORD }}
+          ZSTEP_TOKEN_TRANSPORT_KEY: ${{ secrets.ZSTEP_TOKEN_TRANSPORT_KEY }}
+        run: |
+          python login_probe.py \
+            --account "${{ matrix.account }}" \
+            --node "job${{ matrix.slot }}" \
+            --chain-only \
+            --emit-tokens "tokens-${{ matrix.slot }}.b64" \
+            2>&1 | tee "leg-c-${{ matrix.slot }}.txt"
+      - name: upload sealed tokens
+        uses: actions/upload-artifact@v4
+        with:
+          name: leg-c-tokens-${{ matrix.slot }}
+          path: tokens-${{ matrix.slot }}.b64
+      - name: upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: leg-c-ev-${{ matrix.slot }}
+          path: leg-c-${{ matrix.slot }}.txt
