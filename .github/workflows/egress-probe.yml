@@ -1,12 +1,10 @@
 name: egress-probe
 
 # push 自动触发（首次推送即跑，无需 gh 手动 dispatch）；
-# workflow_dispatch 便于反复手点看跨 run 稳定性；schedule 每 6 小时看跨时段分散度。
+# workflow_dispatch 便于反复手点看跨 run 稳定性（Leg A 已定论，去掉每 6 小时 cron 免耗分钟）。
 on:
   push:
   workflow_dispatch:
-  schedule:
-    - cron: "0 */6 * * *"
 
 jobs:
   probe:

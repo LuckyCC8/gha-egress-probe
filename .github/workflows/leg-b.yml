@@ -1,0 +1,73 @@
+name: leg-b
+
+# Leg B：真烧 ① —— 每个并发 job 落在各自独立的 runner 出口 IP（Leg A 已证 12/12 互不相同），
+# 在本 IP 上跑 Zepp 登录 ①②③ 验「境外 DC IP 是否被应用层受理」，再连打 ① 探「每 IP 阈值是否仍 ~10」。
+# 手动触发（workflow_dispatch）以免误烧 ① 配额；口令走 repo secret，不进文件、不进命令行。
+on:
+  workflow_dispatch:
+    inputs:
+      max_attempts:
+        description: "每 job 连打 ① 的上限（含链路里的 ①）"
+        default: "12"
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slot: 1
+            account: bigfish1@163.com
+          - slot: 2
+            account: bigfish2@163.com
+          - slot: 3
+            account: bigfish3@163.com
+          - slot: 4
+            account: bigfish4@163.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install deps
+        run: pip install --quiet httpx pycryptodome
+      - name: burn step-1 from this runner IP
+        env:
+          ZSTEP_PROBE_PASSWORD: ${{ secrets.ZSTEP_PROBE_PASSWORD }}
+        run: |
+          python login_probe.py \
+            --account "${{ matrix.account }}" \
+            --node "job${{ matrix.slot }}" \
+            --max-attempts "${{ inputs.max_attempts || 12 }}" \
+            2>&1 | tee "leg-b-${{ matrix.slot }}.txt"
+      - name: upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: leg-b-${{ matrix.slot }}
+          path: leg-b-${{ matrix.slot }}.txt
+
+  collate:
+    needs: probe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: leg-b-*
+          merge-multiple: true
+          path: all
+      - name: verdict
+        run: |
+          echo "===== EVIDENCE (egress_ip per job) ====="
+          grep -h '^EVIDENCE' all/*.txt | sort
+          echo
+          echo "===== VERDICT (chain_ok / first_429_at / statuses) ====="
+          grep -h '^VERDICT' all/*.txt | sort
+          echo
+          {
+            echo "### Leg B verdict"
+            echo '```'
+            grep -h '^EVIDENCE' all/*.txt | sort
+            grep -h '^VERDICT' all/*.txt | sort
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
