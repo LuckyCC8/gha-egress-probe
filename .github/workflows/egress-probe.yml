@@ -43,7 +43,7 @@ jobs:
       - name: download all ip artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: ips-
+          pattern: ips-*
           merge-multiple: true
           path: all
       - name: dedup + verdict
